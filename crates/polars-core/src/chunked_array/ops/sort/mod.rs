@@ -245,6 +245,83 @@ where
     }
 }
 
+fn radix_arg_sort_numeric<T>(ca: &ChunkedArray<T>, options: SortOptions) -> Option<IdxCa>
+where
+    T: PolarsNumericType,
+{
+    match T::get_dtype() {
+        DataType::UInt32 => Some(radix_arg_sort_cast::<T, u32, _>(ca, options, |v| v as u64)),
+        DataType::UInt64 => Some(radix_arg_sort_cast::<T, u64, _>(ca, options, |v| v)),
+        DataType::Int32 => Some(radix_arg_sort_cast::<T, i32, _>(ca, options, |v| {
+            (v as u32 ^ (1 << 31)) as u64
+        })),
+        DataType::Int64 => Some(radix_arg_sort_cast::<T, i64, _>(ca, options, |v| {
+            v as u64 ^ (1 << 63)
+        })),
+        _ => None,
+    }
+}
+
+fn radix_arg_sort_cast<T, K, F>(ca: &ChunkedArray<T>, options: SortOptions, to_key: F) -> IdxCa
+where
+    T: PolarsNumericType,
+    K: Copy,
+    F: Fn(K) -> u64,
+{
+    let len = ca.len();
+    let mut keys = Vec::with_capacity(len);
+    for arr in ca.downcast_iter() {
+        let values = arr.values().as_slice();
+        debug_assert_eq!(std::mem::size_of::<T::Native>(), std::mem::size_of::<K>());
+        // SAFETY: callers select K from T::get_dtype(), so the primitive array stores exactly K.
+        let values =
+            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const K, values.len()) };
+        keys.extend(values.iter().map(|&v| {
+            let key = to_key(v);
+            if options.descending {
+                !key
+            } else {
+                key
+            }
+        }));
+    }
+
+    let mut idx: Vec<IdxSize> = (0..len as IdxSize).collect();
+    let mut scratch = vec![0 as IdxSize; len];
+
+    for byte_idx in 0..std::mem::size_of::<K>() {
+        let shift = byte_idx * 8;
+        let mut counts = [0usize; 256];
+        for &i in &idx {
+            counts[((keys[i as usize] >> shift) & 0xff) as usize] += 1;
+        }
+
+        let mut offset = 0;
+        for count in &mut counts {
+            let next = offset + *count;
+            *count = offset;
+            offset = next;
+        }
+
+        for &i in &idx {
+            let key_byte = ((keys[i as usize] >> shift) & 0xff) as usize;
+            scratch[counts[key_byte]] = i;
+            counts[key_byte] += 1;
+        }
+
+        std::mem::swap(&mut idx, &mut scratch);
+    }
+
+    if let Some(limit) = options.limit {
+        idx.truncate(std::cmp::min(limit as usize, idx.len()));
+    }
+
+    ChunkedArray::with_chunk(
+        ca.name().clone(),
+        IdxArr::from_data_default(Buffer::from(idx), None),
+    )
+}
+
 fn arg_sort_numeric<T>(ca: &ChunkedArray<T>, mut options: SortOptions) -> IdxCa
 where
     T: PolarsNumericType,
@@ -252,6 +329,9 @@ where
     options.multithreaded &= POOL.current_num_threads() > 1;
     arg_sort_fast_path!(ca, options);
     if ca.null_count() == 0 {
+        if let Some(idx) = radix_arg_sort_numeric(ca, options) {
+            return idx;
+        }
         let iter = ca
             .downcast_iter()
             .map(|arr| arr.values().as_slice().iter().copied());
