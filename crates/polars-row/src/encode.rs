@@ -61,6 +61,11 @@ pub fn convert_columns_amortized<'a>(
     fields: impl IntoIterator<Item = (RowEncodingOptions, Option<&'a RowEncodingContext>)> + Clone,
     rows: &mut RowsEncoded,
 ) {
+    if let Some(encoded) = try_convert_u32_columns_no_nulls(num_rows, columns, fields.clone()) {
+        *rows = encoded;
+        return;
+    }
+
     let mut masked_out_max_length = 0;
     let mut row_widths = RowWidths::new(num_rows);
     let mut encoders = columns
@@ -852,6 +857,65 @@ unsafe fn encode_validity(
             }
         },
     }
+}
+
+fn try_convert_u32_columns_no_nulls<'a>(
+    num_rows: usize,
+    columns: &[ArrayRef],
+    fields: impl IntoIterator<Item = (RowEncodingOptions, Option<&'a RowEncodingContext>)>,
+) -> Option<RowsEncoded> {
+    use numeric::FixedLengthEncoding;
+
+    if columns.is_empty() {
+        return None;
+    }
+
+    let mut fields = fields.into_iter();
+    let mut arrays = Vec::with_capacity(columns.len());
+    for column in columns {
+        let (opt, dict) = fields.next()?;
+        if dict.is_some()
+            || !matches!(column.dtype(), ArrowDataType::UInt32)
+            || column.null_count() != 0
+        {
+            return None;
+        }
+
+        let array = column
+            .as_any()
+            .downcast_ref::<PrimitiveArray<u32>>()
+            .unwrap();
+        if array.len() != num_rows {
+            return None;
+        }
+
+        arrays.push((array.values().as_slice(), opt));
+    }
+
+    if fields.next().is_some() {
+        return None;
+    }
+
+    let row_width = columns.len() * u32::ENCODED_LEN;
+    let total_num_bytes = num_rows * row_width;
+    let mut values = vec![0; total_num_bytes];
+    let mut offsets = Vec::with_capacity(num_rows + 1);
+    offsets.extend((0..=num_rows).map(|i| i * row_width));
+
+    for (row, row_bytes) in values.chunks_exact_mut(row_width).enumerate() {
+        let mut offset = 0;
+        for (values, opt) in &arrays {
+            row_bytes[offset] = 1;
+            let mut encoded = values[row].to_be_bytes();
+            if opt.contains(RowEncodingOptions::DESCENDING) {
+                encoded.iter_mut().for_each(|v| *v = !*v);
+            }
+            row_bytes[offset + 1..offset + u32::ENCODED_LEN].copy_from_slice(&encoded);
+            offset += u32::ENCODED_LEN;
+        }
+    }
+
+    Some(RowsEncoded { values, offsets })
 }
 
 pub fn fixed_size(dtype: &ArrowDataType, dict: Option<&RowEncodingContext>) -> Option<usize> {
