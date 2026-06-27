@@ -1,5 +1,6 @@
 use arrow::legacy::kernels::sort_partition::{create_clean_partitions, partition_to_groups};
 use polars_error::check_signals;
+use polars_utils::idx_vec::IdxVec;
 use polars_utils::total_ord::{ToTotalOrd, TotalHash};
 
 use super::*;
@@ -8,6 +9,9 @@ use crate::chunked_array::ops::row_encode::_get_rows_encoded_ca_unordered;
 use crate::config::verbose;
 use crate::series::BitRepr;
 use crate::utils::flatten::flatten_par;
+
+const DENSE_GROUP_MAX_RANGE: u128 = 65_536;
+const DENSE_GROUP_MAX_RANGE_FACTOR: usize = 4;
 
 /// Used to create the tuples for a group_by operation.
 pub trait IntoGroupsType {
@@ -52,6 +56,66 @@ where
     } else {
         group_by(ca.iter(), sorted)
     }
+}
+
+fn dense_integer_groups<T>(ca: &ChunkedArray<T>, sorted: bool) -> Option<GroupsType>
+where
+    T: PolarsNumericType,
+    T::Native: Copy + Into<i128>,
+{
+    if ca.has_nulls() {
+        return None;
+    }
+
+    let mut min: Option<i128> = None;
+    let mut max: Option<i128> = None;
+    for arr in ca.downcast_iter() {
+        for &v in arr.values().as_slice() {
+            let v = v.into();
+            min = Some(min.map_or(v, |m| m.min(v)));
+            max = Some(max.map_or(v, |m| m.max(v)));
+        }
+    }
+
+    let (min, max) = match (min, max) {
+        (Some(min), Some(max)) => (min, max),
+        _ => return Some(GroupsType::Idx(GroupsIdx::default())),
+    };
+
+    let range = (max - min) as u128 + 1;
+    if range > DENSE_GROUP_MAX_RANGE {
+        return None;
+    }
+
+    let range = range as usize;
+    if range > ca.len().saturating_mul(DENSE_GROUP_MAX_RANGE_FACTOR) {
+        return None;
+    }
+
+    let mut groups = (0..range).map(|_| IdxVec::new()).collect::<Vec<_>>();
+    let mut idx = 0 as IdxSize;
+    for arr in ca.downcast_iter() {
+        for &v in arr.values().as_slice() {
+            let offset = (v.into() - min) as usize;
+            // SAFETY: offset is derived from values in the observed min/max range,
+            // and the range was used as the dense table length.
+            unsafe { groups.get_unchecked_mut(offset) }.push(idx);
+            idx += 1;
+        }
+    }
+
+    let mut groups = groups
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .map(|group| (group[0], group))
+        .collect::<Vec<_>>();
+
+    if sorted {
+        groups.sort_unstable_by_key(|group| group.0);
+    }
+
+    let (first, all) = groups.into_iter().unzip();
+    Some(GroupsType::Idx(GroupsIdx::new(first, all, sorted)))
 }
 
 impl<T> ChunkedArray<T>
@@ -155,6 +219,9 @@ where
                 let ca: &UInt64Chunked = unsafe {
                     &*(self as *const ChunkedArray<T> as *const ChunkedArray<UInt64Type>)
                 };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 num_groups_proxy(ca, multithreaded, sorted)
             },
             DataType::UInt32 => {
@@ -162,15 +229,30 @@ where
                 let ca: &UInt32Chunked = unsafe {
                     &*(self as *const ChunkedArray<T> as *const ChunkedArray<UInt32Type>)
                 };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 num_groups_proxy(ca, multithreaded, sorted)
             },
             DataType::Int64 => {
+                let ca: &Int64Chunked = unsafe {
+                    &*(self as *const ChunkedArray<T> as *const ChunkedArray<Int64Type>)
+                };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 let BitRepr::Large(ca) = self.to_bit_repr() else {
                     unreachable!()
                 };
                 num_groups_proxy(&ca, multithreaded, sorted)
             },
             DataType::Int32 => {
+                let ca: &Int32Chunked = unsafe {
+                    &*(self as *const ChunkedArray<T> as *const ChunkedArray<Int32Type>)
+                };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 let BitRepr::Small(ca) = self.to_bit_repr() else {
                     unreachable!()
                 };
@@ -203,6 +285,9 @@ where
                 // convince the compiler that we are this type.
                 let ca: &Int8Chunked =
                     unsafe { &*(self as *const ChunkedArray<T> as *const ChunkedArray<Int8Type>) };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 let s = ca.reinterpret_unsigned();
                 return s.group_tuples(multithreaded, sorted);
             },
@@ -211,6 +296,9 @@ where
                 // convince the compiler that we are this type.
                 let ca: &UInt8Chunked =
                     unsafe { &*(self as *const ChunkedArray<T> as *const ChunkedArray<UInt8Type>) };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 num_groups_proxy(ca, multithreaded, sorted)
             },
             #[cfg(all(feature = "performant", feature = "dtype-i16", feature = "dtype-u16"))]
@@ -218,6 +306,9 @@ where
                 // convince the compiler that we are this type.
                 let ca: &Int16Chunked =
                     unsafe { &*(self as *const ChunkedArray<T> as *const ChunkedArray<Int16Type>) };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 let s = ca.reinterpret_unsigned();
                 return s.group_tuples(multithreaded, sorted);
             },
@@ -227,6 +318,9 @@ where
                 let ca: &UInt16Chunked = unsafe {
                     &*(self as *const ChunkedArray<T> as *const ChunkedArray<UInt16Type>)
                 };
+                if let Some(groups) = dense_integer_groups(ca, sorted) {
+                    return Ok(groups);
+                }
                 num_groups_proxy(ca, multithreaded, sorted)
             },
             _ => {
