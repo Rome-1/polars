@@ -21,7 +21,7 @@ pub fn decode<P: ParquetNativeType, T: NativeType, D: DecoderFunction<P, T>>(
     dfn: D,
 ) -> ParquetResult<()> {
     if cfg!(debug_assertions) && is_optional {
-        assert_eq!(target.len(), validity.len());
+        assert!(validity.is_empty() || target.len() == validity.len());
     }
 
     if D::CAN_TRANSMUTE {
@@ -52,6 +52,12 @@ pub fn decode<P: ParquetNativeType, T: NativeType, D: DecoderFunction<P, T>>(
         })?;
 
         intermediate.clear();
+        if is_optional
+            && (page_validity.is_some() || !validity.is_empty())
+            && validity.len() < target.len()
+        {
+            validity.extend_constant(target.len() - validity.len(), true);
+        }
         decode_aligned_bytes_dispatch(
             values,
             is_optional,
@@ -65,7 +71,7 @@ pub fn decode<P: ParquetNativeType, T: NativeType, D: DecoderFunction<P, T>>(
     }
 
     if cfg!(debug_assertions) && is_optional {
-        assert_eq!(target.len(), validity.len());
+        assert!(validity.is_empty() || target.len() == validity.len());
     }
 
     Ok(())
@@ -80,7 +86,10 @@ pub fn decode_aligned_bytes_dispatch<B: AlignedBytes>(
     validity: &mut MutableBitmap,
     target: &mut Vec<B>,
 ) -> ParquetResult<()> {
-    if is_optional {
+    if is_optional && (page_validity.is_some() || !validity.is_empty()) {
+        if validity.len() < target.len() {
+            validity.extend_constant(target.len() - validity.len(), true);
+        }
         append_validity(page_validity, filter.as_ref(), validity, values.len());
     }
 
