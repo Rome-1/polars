@@ -266,6 +266,7 @@ impl PartitionGroupByExec {
                     keys,
                     &self.phys_aggs,
                     None,
+                    None,
                     state,
                     self.maintain_order,
                     self.slice,

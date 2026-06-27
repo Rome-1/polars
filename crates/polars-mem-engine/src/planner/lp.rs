@@ -41,6 +41,37 @@ fn partitionable_gb(
     }
 }
 
+fn fused_sum_aggs(
+    aggs: &[ExprIR],
+    input_schema: &Schema,
+    expr_arena: &Arena<AExpr>,
+) -> Option<Vec<executors::FusedSumAgg>> {
+    if aggs.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(aggs.len());
+    for agg in aggs {
+        let AExpr::Agg(IRAggExpr::Sum(input)) = expr_arena.get(agg.node()) else {
+            return None;
+        };
+        let AExpr::Column(name) = expr_arena.get(*input) else {
+            return None;
+        };
+        let dtype = input_schema.get(name)?;
+        if dtype.is_logical() || !(dtype.is_primitive_numeric() || dtype.is_bool()) {
+            return None;
+        }
+
+        out.push(executors::FusedSumAgg {
+            input: name.clone(),
+            output: agg.output_name().clone(),
+        });
+    }
+
+    Some(out)
+}
+
 struct ConversionState {
     expr_depth: u16,
 }
@@ -462,6 +493,7 @@ fn create_physical_plan_impl(
                     input,
                     phys_keys,
                     phys_aggs,
+                    fused_sum_aggs(&aggs, &input_schema, expr_arena),
                     apply,
                     maintain_order,
                     input_schema,

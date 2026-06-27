@@ -19,11 +19,32 @@ pub(super) fn evaluate_aggs(
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct FusedSumAgg {
+    pub(crate) input: PlSmallStr,
+    pub(crate) output: PlSmallStr,
+}
+
+fn evaluate_fused_sum_aggs(
+    df: &DataFrame,
+    aggs: &[FusedSumAgg],
+    groups: &GroupPositions,
+) -> PolarsResult<Vec<Column>> {
+    aggs.iter()
+        .map(|agg| {
+            let column = df.column(&agg.input)?;
+            let out = unsafe { column.agg_sum(groups) };
+            Ok(out.with_name(agg.output.clone()))
+        })
+        .collect()
+}
+
 /// Take an input Executor and a multiple expressions
 pub struct GroupByExec {
     input: Box<dyn Executor>,
     keys: Vec<Arc<dyn PhysicalExpr>>,
     aggs: Vec<Arc<dyn PhysicalExpr>>,
+    fused_sum_aggs: Option<Vec<FusedSumAgg>>,
     apply: Option<Arc<dyn DataFrameUdf>>,
     maintain_order: bool,
     input_schema: SchemaRef,
@@ -36,6 +57,7 @@ impl GroupByExec {
         input: Box<dyn Executor>,
         keys: Vec<Arc<dyn PhysicalExpr>>,
         aggs: Vec<Arc<dyn PhysicalExpr>>,
+        fused_sum_aggs: Option<Vec<FusedSumAgg>>,
         apply: Option<Arc<dyn DataFrameUdf>>,
         maintain_order: bool,
         input_schema: SchemaRef,
@@ -45,6 +67,7 @@ impl GroupByExec {
             input,
             keys,
             aggs,
+            fused_sum_aggs,
             apply,
             maintain_order,
             input_schema,
@@ -58,6 +81,7 @@ pub(super) fn group_by_helper(
     mut df: DataFrame,
     keys: Vec<Column>,
     aggs: &[Arc<dyn PhysicalExpr>],
+    fused_sum_aggs: Option<&[FusedSumAgg]>,
     apply: Option<Arc<dyn DataFrameUdf>>,
     state: &ExecutionState,
     maintain_order: bool,
@@ -84,7 +108,10 @@ pub(super) fn group_by_helper(
     let (mut columns, agg_columns) = POOL.install(|| {
         let get_columns = || gb.keys_sliced(slice);
 
-        let get_agg = || evaluate_aggs(&df, aggs, groups, state);
+        let get_agg = || match fused_sum_aggs {
+            Some(fused_sum_aggs) => evaluate_fused_sum_aggs(&df, fused_sum_aggs, groups),
+            None => evaluate_aggs(&df, aggs, groups, state),
+        };
 
         rayon::join(get_columns, get_agg)
     });
@@ -104,6 +131,7 @@ impl GroupByExec {
             df,
             keys,
             &self.aggs,
+            self.fused_sum_aggs.as_deref(),
             self.apply.take(),
             state,
             self.maintain_order,

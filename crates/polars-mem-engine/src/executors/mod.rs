@@ -32,7 +32,7 @@ use rayon::prelude::*;
 pub(super) use self::cache::*;
 pub(super) use self::ext_context::*;
 pub(super) use self::filter::*;
-pub(super) use self::group_by::*;
+pub(crate) use self::group_by::*;
 #[cfg(feature = "dynamic_group_by")]
 pub(super) use self::group_by_dynamic::*;
 pub(super) use self::group_by_partitioned::*;
