@@ -274,6 +274,23 @@ fn top_k_by_impl(
     }
 
     let multithreaded = k >= 10000 && POOL.current_num_threads() > 1;
+    if by.len() == 1
+        && by[0].dtype().is_primitive_numeric()
+        && by[0].null_count() == 0
+        && k.saturating_mul(16) < by[0].len()
+    {
+        let sort_options = SortOptions {
+            descending: !descending.first().copied().unwrap_or(false),
+            nulls_last: true,
+            multithreaded,
+            maintain_order: false,
+            limit: Some(k as IdxSize),
+        };
+        let idx = by[0].arg_sort(sort_options);
+        let result = unsafe { src.as_materialized_series().take_unchecked(&idx) };
+        return Ok(result.into());
+    }
+
     let mut sort_options = SortMultipleOptions {
         descending: descending.into_iter().map(|x| !x).collect(),
         nulls_last: vec![true; by.len()],
