@@ -225,9 +225,23 @@ where
                     &mut decoded.0,
                 )
             },
-            StateTranslation::DeltaBinaryPacked(decoder) => {
+            StateTranslation::DeltaBinaryPacked(mut decoder) => {
                 let num_rows = decoder.len();
-                let values = decoder.collect::<Vec<i64>>()?;
+
+                // Reuse the per-decoder scratch Vec<i64> across pages: clear
+                // length (capacity preserved) then materialize this page's
+                // values into it. After the first page that grew the scratch,
+                // subsequent pages of similar shape avoid Vec allocator
+                // traffic and the cold-cache cost of fresh allocations.
+                let scratch = &mut self.0.delta_scratch;
+                scratch.clear();
+                scratch.reserve(num_rows);
+                decoder.collect_n(scratch, num_rows)?;
+
+                // Borrow as immutable slice so the closure below can
+                // simultaneously call `self.0.decoder.decode`.
+                let values: &[i64] = scratch.as_slice();
+                let dfn = self.0.decoder;
 
                 let mut i = 0;
                 unspecialized_decode(
@@ -236,7 +250,7 @@ where
                         use num_traits::AsPrimitive;
                         let value = values[i];
                         i += 1;
-                        Ok(self.0.decoder.decode(value.as_()))
+                        Ok(dfn.decode(value.as_()))
                     },
                     filter,
                     state.page_validity,

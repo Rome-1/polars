@@ -18,6 +18,13 @@ where
 {
     pub(crate) decoder: D,
     pub(crate) intermediate: Vec<P>,
+    /// Per-decoder scratch reused across pages for delta-bitpacked decode.
+    ///
+    /// Holds the materialized `i64` values for one parquet page at a time.
+    /// We `clear()` (which keeps capacity) before each page so allocator
+    /// traffic, repeated zeroing, and cache churn drop on scan-heavy
+    /// columns that hit the DELTA_BINARY_PACKED path repeatedly.
+    pub(crate) delta_scratch: Vec<i64>,
     _pd: std::marker::PhantomData<(P, T)>,
 }
 
@@ -32,6 +39,7 @@ where
         Self {
             decoder,
             intermediate: Vec::new(),
+            delta_scratch: Vec::new(),
             _pd: std::marker::PhantomData,
         }
     }
