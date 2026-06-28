@@ -211,9 +211,32 @@ pub fn decompress(
 
         #[cfg(feature = "zstd")]
         Compression::Zstd => {
-            use std::io::Read;
-            let mut decoder = zstd::Decoder::with_buffer(input_buf)?;
-            decoder.read_exact(output_buf).map_err(|e| e.into())
+            // Reuse a per-thread zstd `Decompressor` (and its underlying ZSTD_DCtx)
+            // across page decompressions. The streaming `zstd::Decoder::with_buffer`
+            // path allocates a fresh BufReader + decompression context per call;
+            // for parquet column pages this happens hundreds of times per scan.
+            //
+            // Invariant: `zstd::bulk::Decompressor::decompress_to_buffer` produces
+            // identical output bytes to the streaming reader on well-formed input.
+            // Each call resets internal state, so reuse is safe; the buffer cell is
+            // per-thread and never aliased.
+            use std::cell::RefCell;
+            thread_local! {
+                static ZSTD_DECOMPRESSOR: RefCell<zstd::bulk::Decompressor<'static>> =
+                    RefCell::new(zstd::bulk::Decompressor::new().expect("zstd Decompressor init"));
+            }
+            ZSTD_DECOMPRESSOR.with(|cell| {
+                let mut decompressor = cell.borrow_mut();
+                let written = decompressor
+                    .decompress_to_buffer(input_buf, output_buf)
+                    .map_err(ParquetError::from)?;
+                if written != output_buf.len() {
+                    return Err(ParquetError::oos(
+                        "zstd decompressed size does not match expected output length",
+                    ));
+                }
+                Ok(())
+            })
         },
         #[cfg(not(feature = "zstd"))]
         Compression::Zstd => Err(ParquetError::FeatureNotActive(
