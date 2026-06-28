@@ -222,6 +222,83 @@ where
     ca.into_inner().into_series()
 }
 
+// === Dense low-cardinality aggregation ===
+//
+// When the number of groups is small and the per-group state fits in cache, it
+// is profitable to drop the parallel-per-group `take_agg_*` path (which gathers
+// scattered row indices for each group) and replace it with a sequential scan
+// that updates a dense, group-id-indexed state vector. This is the data-layout
+// shape that PGO cannot synthesize.
+//
+// We currently only specialise SUM with no nulls and a single chunk; this is
+// the simplest case to get right and the dominant shape for the ClickBench
+// low-cardinality dimensions (e.g. `RegionID`, `OS`, `CounterID`).
+//
+// Cache budget: 256 KB worth of `T::Native` (the L2-resident bound used in
+// the spec). At 8 B/state this caps groups at 32 K, well above the threshold
+// below — the explicit count bound dominates.
+const DENSE_LOWCARD_MAX_GROUPS: usize = 256;
+const DENSE_LOWCARD_STATE_BUDGET_BYTES: usize = 256 * 1024;
+
+/// Returns `true` when the dense low-cardinality SUM path is applicable.
+#[inline]
+fn dense_lowcard_sum_applicable<TNative>(num_groups: usize, no_nulls: bool, n_chunks: usize) -> bool
+where
+    TNative: Sized,
+{
+    no_nulls
+        && n_chunks == 1
+        && num_groups > 0
+        && num_groups <= DENSE_LOWCARD_MAX_GROUPS
+        && num_groups
+            .saturating_mul(std::mem::size_of::<TNative>())
+            <= DENSE_LOWCARD_STATE_BUDGET_BYTES
+}
+
+/// Dense low-cardinality SUM: scan values once, indexed by group id, into a
+/// `Vec<T::Native>` state vector of length `num_groups`. The output preserves
+/// the `groups.first()` ordering used by `_agg_helper_idx_no_null`.
+///
+/// # Safety
+/// - `arr` must have no null values (caller-enforced).
+/// - Every index in every group bucket must be in bounds of `arr.values()`.
+#[inline]
+unsafe fn dense_lowcard_sum<T>(
+    groups: &GroupsIdx,
+    arr: &PrimitiveArray<T::Native>,
+) -> Series
+where
+    T: PolarsNumericType,
+    T::Native: NativeType + Num + Zero + std::ops::AddAssign + Copy,
+    ChunkedArray<T>: IntoSeries,
+{
+    let num_groups = groups.len();
+    let values = arr.values().as_slice();
+
+    // Dense, group-id-indexed state vector. Zero-initialised so empty groups
+    // produce a zero sum — the same invariant `_agg_helper_idx_no_null` upholds.
+    let mut state: Vec<T::Native> = vec![T::Native::zero(); num_groups];
+
+    // Single sequential scan over the row indices stored in each per-group
+    // `IdxVec`. The state vector is dense and tiny (<= 256 entries), so the
+    // store side stays in L1; the load side is the contiguous `values` slice.
+    let all = groups.all();
+    for (gid, idx_vec) in all.iter().enumerate() {
+        // SAFETY: `gid < num_groups == state.len()`.
+        let slot = unsafe { state.get_unchecked_mut(gid) };
+        let mut acc = *slot;
+        for &row_idx in idx_vec.iter() {
+            // SAFETY: caller guarantees indices are in bounds of `values`.
+            let v = unsafe { *values.get_unchecked(row_idx as usize) };
+            acc += v;
+        }
+        *slot = acc;
+    }
+
+    let ca = ChunkedArray::<T>::from_vec(PlSmallStr::EMPTY, state);
+    ca.into_series()
+}
+
 pub trait TakeExtremum {
     fn take_min(self, other: Self) -> Self;
 
@@ -679,6 +756,16 @@ where
                 let ca = self.rechunk();
                 let arr = ca.downcast_iter().next().unwrap();
                 let no_nulls = arr.null_count() == 0;
+
+                // Dense low-cardinality SUM fast path. Activated only when the
+                // per-group state fits in cache and the input has no nulls;
+                // otherwise fall through to the existing per-group parallel
+                // aggregation, which is the only safe choice for sparse
+                // group-id distributions and validity-aware sums.
+                if dense_lowcard_sum_applicable::<T::Native>(groups.len(), no_nulls, 1) {
+                    return unsafe { dense_lowcard_sum::<T>(groups, arr) };
+                }
+
                 _agg_helper_idx_no_null::<T, _>(groups, |(first, idx)| {
                     debug_assert!(idx.len() <= self.len());
                     if idx.is_empty() {
