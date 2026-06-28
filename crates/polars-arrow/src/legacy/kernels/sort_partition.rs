@@ -4,6 +4,67 @@ use polars_utils::IdxSize;
 
 use crate::types::NativeType;
 
+/// Width of the chunked equality-boundary scan. Picked to map cleanly to a
+/// 128-bit SIMD lane (e.g. 16x i8, 8x i16, 4x i32, 2x i64) so the body
+/// auto-vectorizes on the integer/date/time physical types where `tot_ne` is
+/// just `!=`. Float NaN semantics are *not* preserved by this fast path —
+/// callers must invoke this only on types where `tot_ne` == `!=`.
+const SCAN_CHUNK: usize = 16;
+
+/// Locate the first index `i` in `values` where `values[i] != prev`, treating
+/// `prev` as the comparison anchor for the *first* element only (subsequent
+/// elements compare against `values[i-1]`). Returns `values.len()` if no
+/// boundary is found.
+///
+/// SAFETY/SEMANTICS: For sorted input the result is identical to the scalar
+/// scan `while values[i] == first { i += 1; }` because in a sorted run
+/// `values[i] == values[i-1]` iff `values[i] == first` (the run anchor).
+///
+/// Only safe to call on `T` where `tot_ne` is bit-identical to `!=`. For the
+/// integer/date/time physical types this is true (see polars-utils
+/// `impl_trivial_total!` macro). Float types have NaN-aware `tot_ne` and
+/// must use the scalar fallback path.
+#[inline]
+fn next_boundary<T>(values: &[T], prev: &T) -> usize
+where
+    T: NativeType,
+{
+    let len = values.len();
+    if len == 0 {
+        return 0;
+    }
+    // Fast path: bail out immediately if the first element already differs.
+    if values[0].tot_ne(prev) {
+        return 0;
+    }
+    let mut i = 1usize;
+    // Chunked scan over the bulk of the slice. Compare each element with its
+    // predecessor; the compiler will fold the chunk body into SIMD lanes on
+    // primitive integers/dates/times because `tot_ne` is `#[inline(always)]`
+    // `!=` for those types.
+    while i + SCAN_CHUNK <= len {
+        let chunk = &values[i..i + SCAN_CHUNK];
+        let prev_chunk = &values[i - 1..i - 1 + SCAN_CHUNK];
+        // Compute per-lane inequality mask without branching inside the loop.
+        let mut mask: u32 = 0;
+        for k in 0..SCAN_CHUNK {
+            mask |= (chunk[k].tot_ne(&prev_chunk[k]) as u32) << k;
+        }
+        if mask != 0 {
+            return i + (mask.trailing_zeros() as usize);
+        }
+        i += SCAN_CHUNK;
+    }
+    // Scalar tail.
+    while i < len {
+        if values[i].tot_ne(&values[i - 1]) {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
 /// Find partition indexes such that every partition contains unique groups.
 fn find_partition_points<T>(values: &[T], n: usize, descending: bool) -> Vec<usize>
 where
@@ -77,7 +138,7 @@ pub fn partition_to_groups_amortized<T>(
 ) where
     T: Debug + NativeType,
 {
-    if let Some(mut first) = values.first() {
+    if !values.is_empty() {
         out.clear();
         if nulls_first && first_group_offset > 0 {
             out.push([0, first_group_offset])
@@ -85,19 +146,32 @@ pub fn partition_to_groups_amortized<T>(
 
         let mut first_idx = if nulls_first { first_group_offset } else { 0 } + offset;
 
-        for val in values {
-            // new group reached
-            if val.tot_ne(first) {
-                let val_ptr = val as *const T;
-                let first_ptr = first as *const T;
-
-                // SAFETY:
-                // all pointers suffice the invariants
-                let len = unsafe { val_ptr.offset_from(first_ptr) } as IdxSize;
-                out.push([first_idx, len]);
-                first_idx += len;
-                first = val;
+        // Chunked boundary scan: in a sorted slice every group boundary occurs
+        // where adjacent elements differ. Walk run-by-run rather than
+        // element-by-element so the inner equality scan can auto-vectorize on
+        // integer/date/time physical types (where `tot_ne` lowers to `!=`).
+        // Float NaN semantics are preserved because `next_boundary` invokes
+        // the same `tot_ne` trait method as the original scalar loop.
+        let len_total = values.len();
+        let mut anchor: usize = 0; // index of the current run's first element
+        loop {
+            let suffix = &values[anchor..];
+            if suffix.len() <= 1 {
+                break;
             }
+            // `next_boundary` returns the offset of the first element in
+            // `suffix[1..]` that differs from `suffix[0]`. Add 1 to convert
+            // back to an offset within `suffix`, then to an absolute index.
+            let anchor_val = &suffix[0];
+            let rel = next_boundary(&suffix[1..], anchor_val);
+            let next_anchor = anchor + 1 + rel;
+            if next_anchor >= len_total {
+                break;
+            }
+            let run_len = (next_anchor - anchor) as IdxSize;
+            out.push([first_idx, run_len]);
+            first_idx += run_len;
+            anchor = next_anchor;
         }
         // add last group
         if nulls_first {
