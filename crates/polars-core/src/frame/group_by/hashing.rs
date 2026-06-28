@@ -125,6 +125,34 @@ where
 {
     let init_size = get_init_size();
 
+    // APE mut: groupby-hash-cache
+    // Without caching, each key is hashed `n_partitions` times (once per thread)
+    // via k.dirty_hash() in the partition-filter check below. Precomputing hashes
+    // once trades 8 bytes/key of storage for (n_partitions - 1) recomputations.
+    //
+    // Threshold (per Codex refine): skip when n_partitions <= 2 OR total
+    // n_keys < 100_000. Below these bounds the allocator + L2/L3 cache pressure
+    // from the Vec<u64> exceeds the savings from avoided recomputation.
+    // Invariant: dirty_hash is deterministic, so the cached value equals the
+    // inline call -> partition assignment is unchanged.
+    let total_keys: usize = keys.iter().map(|k| k.as_ref().len()).sum();
+    let use_hash_cache = n_partitions > 2 && total_keys >= 100_000;
+
+    let hashes_cache: Option<Vec<Vec<u64>>> = if use_hash_cache {
+        Some(POOL.install(|| {
+            keys.par_iter()
+                .map(|ks| {
+                    ks.as_ref()
+                        .iter()
+                        .map(|k| k.to_total_ord().dirty_hash())
+                        .collect::<Vec<u64>>()
+                })
+                .collect::<Vec<_>>()
+        }))
+    } else {
+        None
+    };
+
     // We will create a hashtable in every thread.
     // We use the hash to partition the keys to the matching hashtable.
     // Every thread traverses all keys/hashes and ignores the ones that doesn't fall in that partition.
@@ -135,15 +163,21 @@ where
                 let mut hash_tbl = PlHashMap::with_capacity(init_size);
 
                 let mut offset = 0;
-                for keys in &keys {
+                for (slice_idx, keys) in keys.iter().enumerate() {
                     let keys = keys.as_ref();
                     let len = keys.len() as IdxSize;
+                    let cached_hashes = hashes_cache.as_ref().map(|c| c[slice_idx].as_slice());
 
                     for (key_idx, k) in keys.iter().enumerate_idx() {
                         let k = k.to_total_ord();
                         let idx = key_idx + offset;
 
-                        if thread_no == hash_to_partition(k.dirty_hash(), n_partitions) {
+                        let h = match cached_hashes {
+                            Some(hs) => unsafe { *hs.get_unchecked(key_idx as usize) },
+                            None => k.dirty_hash(),
+                        };
+
+                        if thread_no == hash_to_partition(h, n_partitions) {
                             match hash_tbl.entry(k) {
                                 Entry::Vacant(entry) => {
                                     entry.insert((idx, unitvec![idx]));
