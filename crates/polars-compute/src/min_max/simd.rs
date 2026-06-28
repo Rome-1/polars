@@ -34,42 +34,112 @@ where
         return None;
     }
 
-    let mut arr_chunks = arr.chunks_exact(N);
-
     let identity = Simd::splat(scalar_identity);
-    let mut state = identity;
+
+    // Maintain 4 parallel accumulators to widen ILP across the chunk loop.
+    // simd_f is min/max (or NaN-propagating variants), which are associative and
+    // commutative — any input safely reduced through state_i for i in [0,4) yields
+    // the same final scalar after merging.
+    let mut state_0 = identity;
+    let mut state_1 = identity;
+    let mut state_2 = identity;
+    let mut state_3 = identity;
+
     if let Some(valid) = validity {
         if valid.unset_bits() == arr.len() {
             return None;
         }
 
         let mask = BitMask::from_bitmap(valid);
+        let num_chunks = arr.len() / N;
+        let main_chunks = num_chunks - (num_chunks % 4);
+
         let mut offset = 0;
-        for c in arr_chunks.by_ref() {
+        let arr_ptr = arr.as_ptr();
+        // SAFETY: main_chunks * N <= arr.len(), so each Simd::from_slice over an
+        // N-wide window is in bounds.
+        let mut i = 0;
+        while i < main_chunks {
+            let base = i * N;
+            // SAFETY: base + 4*N <= arr.len() since i + 4 <= main_chunks.
+            let c0 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base), N) };
+            let c1 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + N), N) };
+            let c2 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 2 * N), N) };
+            let c3 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 3 * N), N) };
+
+            let m0: Mask<_, N> = mask.get_simd(offset);
+            let m1: Mask<_, N> = mask.get_simd(offset + N);
+            let m2: Mask<_, N> = mask.get_simd(offset + 2 * N);
+            let m3: Mask<_, N> = mask.get_simd(offset + 3 * N);
+
+            state_0 = simd_f(state_0, m0.select(Simd::from_slice(c0), identity));
+            state_1 = simd_f(state_1, m1.select(Simd::from_slice(c1), identity));
+            state_2 = simd_f(state_2, m2.select(Simd::from_slice(c2), identity));
+            state_3 = simd_f(state_3, m3.select(Simd::from_slice(c3), identity));
+
+            offset += 4 * N;
+            i += 4;
+        }
+
+        // Trailing 1-3 full chunks via existing single-accumulator path.
+        let tail_start = main_chunks * N;
+        let tail_full_end = num_chunks * N;
+        let mut arr_chunks = arr[tail_start..].chunks_exact(N);
+        for c in arr_chunks.by_ref().take(num_chunks - main_chunks) {
             let m: Mask<_, N> = mask.get_simd(offset);
-            state = simd_f(state, m.select(Simd::from_slice(c), identity));
+            state_0 = simd_f(state_0, m.select(Simd::from_slice(c), identity));
             offset += N;
         }
+
         if arr.len() % N > 0 {
             let mut rest: [T; N] = identity.to_array();
-            let arr_rest = arr_chunks.remainder();
+            let arr_rest = &arr[tail_full_end..];
             rest[..arr_rest.len()].copy_from_slice(arr_rest);
             let m: Mask<_, N> = mask.get_simd(offset);
-            state = simd_f(state, m.select(Simd::from_array(rest), identity));
+            state_0 = simd_f(state_0, m.select(Simd::from_array(rest), identity));
         }
     } else {
-        for c in arr_chunks.by_ref() {
-            state = simd_f(state, Simd::from_slice(c));
+        let num_chunks = arr.len() / N;
+        let main_chunks = num_chunks - (num_chunks % 4);
+
+        let arr_ptr = arr.as_ptr();
+        let mut i = 0;
+        while i < main_chunks {
+            let base = i * N;
+            // SAFETY: base + 4*N <= arr.len() since i + 4 <= main_chunks.
+            let c0 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base), N) };
+            let c1 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + N), N) };
+            let c2 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 2 * N), N) };
+            let c3 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 3 * N), N) };
+
+            state_0 = simd_f(state_0, Simd::from_slice(c0));
+            state_1 = simd_f(state_1, Simd::from_slice(c1));
+            state_2 = simd_f(state_2, Simd::from_slice(c2));
+            state_3 = simd_f(state_3, Simd::from_slice(c3));
+
+            i += 4;
         }
+
+        // Trailing 1-3 full chunks.
+        let tail_start = main_chunks * N;
+        let tail_full_end = num_chunks * N;
+        let mut arr_chunks = arr[tail_start..].chunks_exact(N);
+        for c in arr_chunks.by_ref().take(num_chunks - main_chunks) {
+            state_0 = simd_f(state_0, Simd::from_slice(c));
+        }
+
         if arr.len() % N > 0 {
             let mut rest: [T; N] = identity.to_array();
-            let arr_rest = arr_chunks.remainder();
+            let arr_rest = &arr[tail_full_end..];
             rest[..arr_rest.len()].copy_from_slice(arr_rest);
-            state = simd_f(state, Simd::from_array(rest));
+            state_0 = simd_f(state_0, Simd::from_array(rest));
         }
     }
 
-    Some(state)
+    // Final merge of the 4 parallel accumulators.
+    let s01 = simd_f(state_0, state_1);
+    let s23 = simd_f(state_2, state_3);
+    Some(simd_f(s01, s23))
 }
 
 fn fold_agg_min_max_kernel<const N: usize, T, F>(
@@ -88,32 +158,85 @@ where
         return None;
     }
 
-    let mut arr_chunks = arr.chunks_exact(N);
-
     let min_identity = Simd::splat(min_scalar_identity);
     let max_identity = Simd::splat(max_scalar_identity);
-    let mut state = (min_identity, max_identity);
+
+    // 4 parallel (min, max) accumulators — widen ILP across the chunk loop.
+    let mut state_0 = (min_identity, max_identity);
+    let mut state_1 = (min_identity, max_identity);
+    let mut state_2 = (min_identity, max_identity);
+    let mut state_3 = (min_identity, max_identity);
+
     if let Some(valid) = validity {
         if valid.unset_bits() == arr.len() {
             return None;
         }
 
         let mask = BitMask::from_bitmap(valid);
+        let num_chunks = arr.len() / N;
+        let main_chunks = num_chunks - (num_chunks % 4);
+
         let mut offset = 0;
-        for c in arr_chunks.by_ref() {
+        let arr_ptr = arr.as_ptr();
+        let mut i = 0;
+        while i < main_chunks {
+            let base = i * N;
+            // SAFETY: base + 4*N <= arr.len() since i + 4 <= main_chunks.
+            let c0 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base), N) };
+            let c1 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + N), N) };
+            let c2 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 2 * N), N) };
+            let c3 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 3 * N), N) };
+
+            let m0: Mask<_, N> = mask.get_simd(offset);
+            let m1: Mask<_, N> = mask.get_simd(offset + N);
+            let m2: Mask<_, N> = mask.get_simd(offset + 2 * N);
+            let m3: Mask<_, N> = mask.get_simd(offset + 3 * N);
+
+            let s0 = Simd::from_slice(c0);
+            let s1 = Simd::from_slice(c1);
+            let s2 = Simd::from_slice(c2);
+            let s3 = Simd::from_slice(c3);
+
+            state_0 = simd_f(
+                state_0,
+                (m0.select(s0, min_identity), m0.select(s0, max_identity)),
+            );
+            state_1 = simd_f(
+                state_1,
+                (m1.select(s1, min_identity), m1.select(s1, max_identity)),
+            );
+            state_2 = simd_f(
+                state_2,
+                (m2.select(s2, min_identity), m2.select(s2, max_identity)),
+            );
+            state_3 = simd_f(
+                state_3,
+                (m3.select(s3, min_identity), m3.select(s3, max_identity)),
+            );
+
+            offset += 4 * N;
+            i += 4;
+        }
+
+        // Trailing 1-3 full chunks via state_0.
+        let tail_start = main_chunks * N;
+        let tail_full_end = num_chunks * N;
+        let mut arr_chunks = arr[tail_start..].chunks_exact(N);
+        for c in arr_chunks.by_ref().take(num_chunks - main_chunks) {
             let m: Mask<_, N> = mask.get_simd(offset);
             let slice = Simd::from_slice(c);
-            state = simd_f(
-                state,
+            state_0 = simd_f(
+                state_0,
                 (m.select(slice, min_identity), m.select(slice, max_identity)),
             );
             offset += N;
         }
+
         if arr.len() % N > 0 {
             let mut min_rest: [T; N] = min_identity.to_array();
             let mut max_rest: [T; N] = max_identity.to_array();
 
-            let arr_rest = arr_chunks.remainder();
+            let arr_rest = &arr[tail_full_end..];
             min_rest[..arr_rest.len()].copy_from_slice(arr_rest);
             max_rest[..arr_rest.len()].copy_from_slice(arr_rest);
 
@@ -122,8 +245,8 @@ where
             let min_rest = Simd::from_array(min_rest);
             let max_rest = Simd::from_array(max_rest);
 
-            state = simd_f(
-                state,
+            state_0 = simd_f(
+                state_0,
                 (
                     m.select(min_rest, min_identity),
                     m.select(max_rest, max_identity),
@@ -131,26 +254,60 @@ where
             );
         }
     } else {
-        for c in arr_chunks.by_ref() {
-            let slice = Simd::from_slice(c);
-            state = simd_f(state, (slice, slice));
+        let num_chunks = arr.len() / N;
+        let main_chunks = num_chunks - (num_chunks % 4);
+
+        let arr_ptr = arr.as_ptr();
+        let mut i = 0;
+        while i < main_chunks {
+            let base = i * N;
+            // SAFETY: base + 4*N <= arr.len() since i + 4 <= main_chunks.
+            let c0 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base), N) };
+            let c1 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + N), N) };
+            let c2 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 2 * N), N) };
+            let c3 = unsafe { std::slice::from_raw_parts(arr_ptr.add(base + 3 * N), N) };
+
+            let s0 = Simd::from_slice(c0);
+            let s1 = Simd::from_slice(c1);
+            let s2 = Simd::from_slice(c2);
+            let s3 = Simd::from_slice(c3);
+
+            state_0 = simd_f(state_0, (s0, s0));
+            state_1 = simd_f(state_1, (s1, s1));
+            state_2 = simd_f(state_2, (s2, s2));
+            state_3 = simd_f(state_3, (s3, s3));
+
+            i += 4;
         }
+
+        // Trailing 1-3 full chunks.
+        let tail_start = main_chunks * N;
+        let tail_full_end = num_chunks * N;
+        let mut arr_chunks = arr[tail_start..].chunks_exact(N);
+        for c in arr_chunks.by_ref().take(num_chunks - main_chunks) {
+            let slice = Simd::from_slice(c);
+            state_0 = simd_f(state_0, (slice, slice));
+        }
+
         if arr.len() % N > 0 {
             let mut min_rest: [T; N] = min_identity.to_array();
             let mut max_rest: [T; N] = max_identity.to_array();
 
-            let arr_rest = arr_chunks.remainder();
+            let arr_rest = &arr[tail_full_end..];
             min_rest[..arr_rest.len()].copy_from_slice(arr_rest);
             max_rest[..arr_rest.len()].copy_from_slice(arr_rest);
 
             let min_rest = Simd::from_array(min_rest);
             let max_rest = Simd::from_array(max_rest);
 
-            state = simd_f(state, (min_rest, max_rest));
+            state_0 = simd_f(state_0, (min_rest, max_rest));
         }
     }
 
-    Some(state)
+    // Final merge of the 4 parallel (min, max) accumulators.
+    let s01 = simd_f(state_0, state_1);
+    let s23 = simd_f(state_2, state_3);
+    Some(simd_f(s01, s23))
 }
 
 macro_rules! impl_min_max_kernel_int {
