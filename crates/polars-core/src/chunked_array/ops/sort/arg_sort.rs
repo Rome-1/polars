@@ -230,6 +230,87 @@ where
         }));
     }
 
+    // Runtime monotonicity detection for IsSorted::Not inputs.
+    //
+    // ClickBench-style workloads often pass through filter/scan stages that
+    // clear the IsSorted flag even when the data remains monotone in practice
+    // (e.g. EventDate after a contiguous-range filter). When the input flag is
+    // Not, we still pay O(n log n). A cheap O(n) monotonicity scan, gated by
+    // an O(min(n, 1024)) prepass, lets us short-circuit to identity/reverse
+    // index buffers when the input is in fact monotone.
+    //
+    // Correctness: returning identity (0..n) requires the WHOLE array to be
+    // non-strictly monotone in the requested direction. The prepass is only a
+    // cheap early-out; the full O(n) confirmation runs before we commit to the
+    // fast path. If the limit is set we still benefit — the identity prefix is
+    // also sorted, so we slice it.
+    if is_sorted_flag == IsSorted::Not && vals.len() >= 2 {
+        let prepass_len = std::cmp::min(vals.len(), 1024);
+        let mut maybe_ascending = true;
+        let mut maybe_descending = true;
+        for w in vals[..prepass_len].windows(2) {
+            match w[0].1.tot_cmp(&w[1].1) {
+                Ordering::Less => maybe_descending = false,
+                Ordering::Greater => maybe_ascending = false,
+                Ordering::Equal => {},
+            }
+            if !maybe_ascending && !maybe_descending {
+                break;
+            }
+        }
+
+        if maybe_ascending || maybe_descending {
+            // Confirm across the full array. We only need to verify the
+            // direction that survived the prepass.
+            let mut full_ascending = maybe_ascending;
+            let mut full_descending = maybe_descending;
+            for w in vals[prepass_len..].windows(2) {
+                if full_ascending {
+                    if matches!(w[0].1.tot_cmp(&w[1].1), Ordering::Greater) {
+                        full_ascending = false;
+                    }
+                }
+                if full_descending {
+                    if matches!(w[0].1.tot_cmp(&w[1].1), Ordering::Less) {
+                        full_descending = false;
+                    }
+                }
+                if !full_ascending && !full_descending {
+                    break;
+                }
+            }
+            // Bridge the prepass/tail boundary.
+            if prepass_len < vals.len() && prepass_len >= 1 {
+                let boundary = vals[prepass_len - 1].1.tot_cmp(&vals[prepass_len].1);
+                if matches!(boundary, Ordering::Greater) {
+                    full_ascending = false;
+                }
+                if matches!(boundary, Ordering::Less) {
+                    full_descending = false;
+                }
+            }
+
+            if (!options.descending && full_ascending)
+                || (options.descending && full_descending)
+            {
+                let len_final = options
+                    .limit
+                    .map_or(len, |limit| std::cmp::min(limit.try_into().unwrap(), len));
+                return ChunkedArray::with_chunk(
+                    name,
+                    IdxArr::from_data_default(
+                        Buffer::from((0..(len_final as IdxSize)).collect::<Vec<IdxSize>>()),
+                        None,
+                    ),
+                );
+            }
+            // Note: for ascending input with descending request (or vice
+            // versa), we fall through to the existing sort. We could call
+            // reverse_stable_no_nulls here, but it consumes the iterators
+            // which we've already drained, so we leave that to a follow-up.
+        }
+    }
+
     let vals = if let Some(limit) = options.limit {
         let limit = limit as usize;
         let out = if limit >= vals.len() {
