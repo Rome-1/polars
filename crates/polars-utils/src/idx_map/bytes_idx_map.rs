@@ -4,7 +4,12 @@ use hashbrown::hash_table::{
 
 use crate::IdxSize;
 
-const BASE_KEY_DATA_CAPACITY: usize = 1024;
+// Initial capacity for the first key-data buffer. Chosen conservatively larger
+// than a single page so the first several geometric doublings (1K, 2K, 4K) are
+// skipped on real workloads, while staying small enough that the many empty
+// per-partition groupers built during partitioned aggregation do not become a
+// memory liability. Subsequent buffers continue to double from this base.
+const BASE_KEY_DATA_CAPACITY: usize = 8 * 1024;
 
 struct Key {
     key_hash: u64,
@@ -45,6 +50,21 @@ impl<V> Default for BytesIndexMap<V> {
 impl<V> BytesIndexMap<V> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a `BytesIndexMap` whose initial key-data arena is sized to the
+    /// caller's estimate of total key bytes. This is a pure performance hint:
+    /// correctness depends only on `len <= capacity` invariants, which the
+    /// underlying `Vec` upholds regardless of the starting capacity. Subsequent
+    /// arena buffers continue to grow geometrically.
+    pub fn with_capacity(estimated_byte_capacity: usize) -> Self {
+        let initial = std::cmp::max(estimated_byte_capacity, BASE_KEY_DATA_CAPACITY);
+        Self {
+            table: HashTable::new(),
+            tuples: Vec::new(),
+            key_data: vec![Vec::with_capacity(initial)],
+            seed: rand::random::<u64>() | 1,
+        }
     }
 
     pub fn reserve(&mut self, additional: usize) {
