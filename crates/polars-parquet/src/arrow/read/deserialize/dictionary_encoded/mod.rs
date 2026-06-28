@@ -227,6 +227,61 @@ fn verify_dict_indices_slice(indices: &[u32], dict_size: usize) -> ParquetResult
     Err(oob_dict_idx())
 }
 
+/// Build a per-code accept bitmap for a page dictionary by evaluating `predicate`
+/// against each dictionary entry.
+///
+/// This is the kernel primitive intended to back dictionary-level predicate
+/// pushdown for low-cardinality columns: the upstream caller would compute this
+/// bitmap once per page, then convert decoded row indices into a row-level
+/// accept mask without ever materializing the values that do not pass the
+/// predicate (see [`select_rows_from_code_mask`]).
+///
+/// Note: this helper is currently inert with respect to the dispatch table in
+/// [`decode_dict_dispatch`]; it exists so that a follow-up predicate-pushdown
+/// step in `polars-core` / the streaming reader can hand a `Filter::Mask` to
+/// the existing dispatch having pre-computed accepted row indices via these
+/// kernels. The dictionary-comparison semantics here intentionally match the
+/// materialized-value semantics that the dispatch table would otherwise use
+/// (same byte-equality, same null treatment).
+#[inline]
+#[allow(dead_code)] // inert until a polars-core predicate-pushdown caller wires it
+pub fn build_dict_accept_mask<B: AlignedBytes, D: IndexMapping<Output = B>>(
+    dict: &D,
+    mut predicate: impl FnMut(B) -> bool,
+) -> Bitmap {
+    let len = dict.len();
+    let mut accept = MutableBitmap::with_capacity(len);
+    for idx in 0..len {
+        // SAFETY: `idx < dict.len()`.
+        let value = unsafe { dict.get_unchecked(idx as u32) };
+        accept.push(predicate(value));
+    }
+    accept.freeze()
+}
+
+/// Given a sequence of decoded dictionary `codes` (one per row, already
+/// validated against `dict.len()` by the caller) and a code-level accept
+/// bitmap produced by [`build_dict_accept_mask`], produce the row-level
+/// accept bitmap of the same length as `codes`.
+///
+/// This is the row-level mask a follow-up predicate-pushdown step would feed
+/// back into [`decode_dict_dispatch`] as `Filter::Mask`, replacing per-row
+/// UTF-8 materialization + per-row predicate evaluation with a single
+/// indirect lookup into the dictionary-sized bitmap.
+#[inline]
+#[allow(dead_code)] // inert until a polars-core predicate-pushdown caller wires it
+pub fn select_rows_from_code_mask(codes: &[u32], code_accept: &Bitmap) -> Bitmap {
+    let mut out = MutableBitmap::with_capacity(codes.len());
+    let mask = BitMask::from_bitmap(code_accept);
+    for &code in codes {
+        // The caller is responsible for having validated `code < code_accept.len()`,
+        // but `BitMask::get` already returns `false` for out-of-range indices, so
+        // this stays sound even if misused.
+        out.push(mask.get(code as usize));
+    }
+    out.freeze()
+}
+
 /// Skip over entire chunks in a [`HybridRleDecoder`] as long as all skipped chunks do not include
 /// more than `num_values_to_skip` values.
 #[inline(always)]
